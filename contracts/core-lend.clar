@@ -120,3 +120,210 @@
 
 (define-read-only (get-decimals)
   (ok (var-get token-decimals)))
+
+(define-read-only (get-balance (account principal))
+  (ok (default-to u0 (map-get? token-balances account))))
+
+(define-read-only (get-total-supply)
+  (ok (var-get total-deposits)))
+
+(define-read-only (get-token-uri)
+  (ok (var-get token-uri)))
+
+(define-public (transfer (amount uint) (sender principal) (recipient principal) (memo (optional (buff 34))))
+  (begin
+    (asserts! (not (is-eq recipient sender)) ERR-INVALID-AMOUNT)
+    (asserts! (or (is-eq tx-sender sender) 
+                 (>= (default-to u0 (map-get? token-approvals {owner: sender, operator: tx-sender})) amount))
+      ERR-NOT-AUTHORIZED)
+    (asserts! (>= (default-to u0 (map-get? token-balances sender)) amount) ERR-INSUFFICIENT-BALANCE)
+    
+    (map-set token-balances sender 
+      (- (default-to u0 (map-get? token-balances sender)) amount))
+    
+    (map-set token-balances recipient 
+      (+ (default-to u0 (map-get? token-balances recipient)) amount))
+    
+    (print {type: "ft_transfer_event", token-id: "CLEND", amount: amount, sender: sender, recipient: recipient})
+    
+    (if (is-some memo)
+      (begin
+        (print {type: "ft_transfer_memo", token-id: "CLEND", memo: (unwrap-panic memo)})
+        true)
+      true)
+    
+    (ok true)))
+
+(define-public (approve (operator principal) (amount uint))
+  (begin
+    (asserts! (not (is-eq operator tx-sender)) ERR-INVALID-AMOUNT)
+    (map-set token-approvals {owner: tx-sender, operator: operator} amount)
+    (print {type: "ft_approve", token-id: "CLEND", spender: operator, amount: amount})
+    (ok true)))
+
+;; Protocol Admin Functions
+
+;; Initialize or update a market
+(define-public (set-market (token-id principal) 
+                         (enabled bool)
+                         (collateral-ratio uint) 
+                         (liquidation-ratio uint)
+                         (liquidation-penalty uint)
+                         (interest-rate uint)
+                         (origination-fee uint)
+                         (reserve-factor uint)
+                         (supply-cap uint)
+                         (borrow-cap uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (>= collateral-ratio liquidation-ratio) ERR-INVALID-AMOUNT)
+    (asserts! (< liquidation-penalty PRECISION) ERR-INVALID-AMOUNT)
+    (asserts! (<= reserve-factor PRECISION) ERR-INVALID-AMOUNT)
+    ;; Additional safety checks
+    (asserts! (> collateral-ratio u0) ERR-INVALID-AMOUNT)
+    (asserts! (> liquidation-ratio u0) ERR-INVALID-AMOUNT)
+    (asserts! (<= interest-rate (* u100 PRECISION)) ERR-INVALID-AMOUNT) ;; Max 100x rate
+    (asserts! (<= origination-fee (/ PRECISION u10)) ERR-INVALID-AMOUNT) ;; Max 10% fee
+    (asserts! (> supply-cap u0) ERR-INVALID-AMOUNT)
+    (asserts! (> borrow-cap u0) ERR-INVALID-AMOUNT)
+    
+    ;; Add token to supported tokens list if not already present
+    (if (not (is-some (index-of (var-get supported-tokens) token-id)))
+        (var-set supported-tokens (unwrap! (as-max-len? (append (var-get supported-tokens) token-id) u100) ERR-INVALID-AMOUNT))
+        false)
+    
+    (map-set markets token-id {
+      enabled: enabled,
+      collateral-ratio: collateral-ratio,
+      liquidation-ratio: liquidation-ratio,
+      liquidation-penalty: liquidation-penalty,
+      interest-rate: interest-rate,
+      origination-fee: origination-fee,
+      reserve-factor: reserve-factor,
+      supply-cap: supply-cap,
+      borrow-cap: borrow-cap,
+      last-interest-update: (default-to (- stacks-block-height u1) 
+                               (get last-interest-update (map-get? markets token-id)))
+    })
+    
+    (ok true)))
+
+;; Set token price from oracle
+(define-public (set-token-price (token-id principal) (price uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (> price u0) ERR-INVALID-AMOUNT)
+    (map-set token-prices token-id price)
+    (ok true)))
+
+;; Transfer contract ownership
+(define-public (transfer-ownership (new-owner principal))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (var-set contract-owner new-owner)
+    (ok true)))
+
+;; Set treasury address
+(define-public (set-treasury (new-treasury principal))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (var-set treasury new-treasury)
+    (ok true)))
+
+;; Pause/unpause protocol
+(define-public (set-protocol-pause (paused bool))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (var-set protocol-paused paused)
+    (ok true)))
+
+;; Core Protocol Functions
+
+;; Calculate the health factor of a user's position
+(define-read-only (get-health-factor (user principal))
+  (let 
+    ((collateral-result (get-user-total-collateral-value user))
+     (borrow-result (get-user-total-borrow-value user))
+     (total-collateral-value (get total collateral-result))
+     (total-borrow-value (get total borrow-result)))
+    
+    (if (is-eq total-borrow-value u0)
+      ;; If no borrows, return max health factor
+      (ok MAX-UINT)
+      ;; Otherwise calculate health factor = (collateral-value * PRECISION) / borrow-value
+      (ok (/ (* total-collateral-value PRECISION) total-borrow-value)))))
+
+;; Calculate the total value of a user's collateral in STX terms
+(define-read-only (get-user-total-collateral-value (user principal))
+  (let 
+    ((tokens (var-get supported-tokens)))
+    (fold check-and-add-collateral tokens {user: user, total: u0})))
+
+;; Helper function to add collateral value for each token
+(define-private (check-and-add-collateral (token principal) (acc {user: principal, total: uint}))
+  (let 
+    ((position (default-to { supplied: u0, borrowed: u0, collateral-enabled: false }
+                  (map-get? user-positions { user: (get user acc), token: token })))
+     (price (default-to u0 (map-get? token-prices token))))
+    
+    (if (get collateral-enabled position)
+      {user: (get user acc), total: (+ (get total acc) (* (get supplied position) price))}
+      acc)))
+
+;; Calculate the total value of a user's borrows in STX terms
+(define-read-only (get-user-total-borrow-value (user principal))
+  (let 
+    ((tokens (var-get supported-tokens)))
+    (fold add-borrow-value tokens {user: user, total: u0})))
+
+;; Helper function to add borrow value for each token
+(define-private (add-borrow-value (token principal) (acc {user: principal, total: uint}))
+  (let 
+    ((position (default-to { supplied: u0, borrowed: u0, collateral-enabled: false }
+                  (map-get? user-positions { user: (get user acc), token: token })))
+     (price (default-to u0 (map-get? token-prices token))))
+    
+    {user: (get user acc), total: (+ (get total acc) (* (get borrowed position) price))}))
+
+;; Get all market tokens
+(define-read-only (get-all-market-tokens)
+  (var-get supported-tokens))
+
+;; Supply assets to earn interest
+(define-public (supply (token-id <sip-010-trait>) (amount uint))
+  (begin
+    (asserts! (not (var-get protocol-paused)) ERR-PAUSED)
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    
+    (let 
+      ((token-principal (contract-of token-id))
+       (market (unwrap! (map-get? markets token-principal) ERR-MARKET-NOT-FOUND))
+       (current-supply (var-get total-deposits))
+       (position (default-to { supplied: u0, borrowed: u0, collateral-enabled: true }
+                   (map-get? user-positions { user: tx-sender, token: token-principal }))))
+      
+      ;; Check market is enabled
+      (asserts! (get enabled market) ERR-MARKET-NOT-FOUND)
+      
+      ;; Check supply cap
+      (asserts! (<= (+ current-supply amount) (get supply-cap market)) ERR-MAX-BORROW-EXCEEDED)
+      
+      ;; Update internal accounting
+      (map-set user-positions { user: tx-sender, token: token-principal }
+        {
+          supplied: (+ (get supplied position) amount),
+          borrowed: (get borrowed position),
+          collateral-enabled: (get collateral-enabled position)
+        })
+      
+      ;; Update total deposits
+      (var-set total-deposits (+ current-supply amount))
+      
+      ;; Transfer tokens to contract
+      (try! (contract-call? token-id transfer amount tx-sender (as-contract tx-sender) none))
+      
+      ;; Mint CLEND tokens to represent share
+      (map-set token-balances tx-sender 
+               (+ (default-to u0 (map-get? token-balances tx-sender)) amount))
+      
+      (ok true))))
